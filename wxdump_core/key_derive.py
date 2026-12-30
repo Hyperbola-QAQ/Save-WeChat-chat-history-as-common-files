@@ -13,13 +13,15 @@ import os
 import struct
 from pathlib import Path
 
+from .paths import WORK_DIR
+
 PAGE_SZ = 4096
 SALT_SZ = 16
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
 KEY_SZ = 32
 KDF_ITER = 256_000
 
-CACHE_DIR = Path.home() / ".wxdump"
+CACHE_DIR = WORK_DIR
 KEYS_FILE = CACHE_DIR / "db_keys.json"
 
 
@@ -49,7 +51,7 @@ def collect_db_files(db_dir: Path) -> list[tuple[str, Path, bytes]]:
 
 
 def derive_keys(passphrase_hex: str, db_dir: Path, progress=None) -> dict[str, dict]:
-    """派生并验证所有库的密钥，缓存到 ~/.wxdump/db_keys.json。
+    """派生并验证所有库的密钥，缓存到 <项目>/.wxdump/db_keys.json。
 
     返回 {相对路径: {"enc_key": hex, "salt": hex}}（仅验证通过的）。
     """

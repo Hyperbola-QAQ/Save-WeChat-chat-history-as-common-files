@@ -4,14 +4,16 @@
   默认 small（中文质量与速度的平衡点；微信语音常带口音，base 以下错字明显）
 - 模型下载：首次运行自动从 HuggingFace 拉取；国内网络建议先
   `export HF_ENDPOINT=https://hf-mirror.com`
-- 结果缓存：~/.wxdump/transcripts/<音频文件名>.txt（重复导出不重复转写）
+- 结果缓存：<项目>/.wxdump/transcripts/<音频文件名>.txt（重复导出不重复转写）
 - 全程本地处理，不上传任何音频
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-CACHE_DIR = Path.home() / ".wxdump" / "transcripts"
+from .paths import WORK_DIR
+
+CACHE_DIR = WORK_DIR / "transcripts"
 INITIAL_PROMPT = "以下是普通话简体中文句子。"  # 引导简体输出
 
 
@@ -32,11 +34,11 @@ _engine_key: tuple[str, str] | None = None
 
 
 def _resolve_model(model_size: str) -> str:
-    """模型标识解析：显式目录 > ~/.wxdump/asr-models 本地缓存 > HF hub id。"""
+    """模型标识解析：显式目录 > 项目 .wxdump/asr-models 本地缓存 > HF hub id。"""
     local = Path(model_size).expanduser()
     if local.is_dir():
         return str(local)
-    default_local = Path.home() / ".wxdump" / "asr-models" / f"faster-whisper-{model_size}"
+    default_local = WORK_DIR / "asr-models" / f"faster-whisper-{model_size}"
     if default_local.is_dir():
         return str(default_local)
     return model_size

@@ -19,9 +19,10 @@ from pathlib import Path
 
 from .chat_store import ChatStore
 from .exporters import FORMATS, export_chat, pack_zip
+from .paths import WORK_DIR
 
 WEBAPP_DIR = Path(__file__).parent.parent / "webapp"
-EXPORT_ROOT = Path.home() / ".wxdump" / "web-exports"
+EXPORT_ROOT = WORK_DIR / "web-exports"
 
 _state = {
     "capture": {"running": False, "error": None, "done": False},
@@ -60,7 +61,8 @@ def _start_capture() -> None:
 
 
 def _run_export(wxids: list[str] | str, formats: list[str], make_zip: bool,
-                with_voice: bool = False, transcribe: bool = False) -> None:
+                with_voice: bool = False, transcribe: bool = False,
+                with_images: bool = False) -> None:
     state = _state["export"]
     state.update(running=True, error=None, done=False, files=[], current=0, progress="")
     try:
@@ -84,11 +86,13 @@ def _run_export(wxids: list[str] | str, formats: list[str], make_zip: bool,
                 from .voice import collect_voices
                 ids = {m.server_id for m in messages if m.msg_type == 34 and m.server_id}
                 if ids:
-                    media = ensure_plain(store.account.db_dir / "message" / "media_0.db")
-                    voice_map = collect_voices(media, ids)
+                    media_db = ensure_plain(store.account.db_dir / "message" / "media_0.db")
+                    voice_map = collect_voices(media_db, ids)
+            media = store.media_library(c["wxid"]) if with_images else None
             files += export_chat(messages, c["name"], EXPORT_ROOT / c["wxid"], formats,
                                  voice_map=voice_map, self_wxid=store.self_wxid(),
                                  peer_wxid=c["wxid"], transcribe=transcribe,
+                                 media=media,
                                  progress=lambda i, n: state.update(
                                      progress=f"转写 {i}/{n}（{c['name']}）"))
         if make_zip and len(files) > 1:
@@ -170,7 +174,8 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(
                     target=_run_export,
                     args=(wxids, formats or ["txt"], bool(body.get("zip")),
-                          bool(body.get("with_voice")) or transcribe, transcribe),
+                          bool(body.get("with_voice")) or transcribe, transcribe,
+                          bool(body.get("with_images"))),
                     daemon=True,
                 ).start()
                 return self._json({"ok": True})

@@ -3,7 +3,7 @@
 设计：sqlcipher CLI 只用来做一件事——把加密库导出成明文库（sqlcipher_export）。
 后续所有查询走 Python sqlite3，避开 CLI 文本输出解析的转义问题。
 所有操作都先复制快照（含 -wal/-shm），绝不写原库，避免干扰运行中的微信。
-明文库缓存在 ~/.wxdump/plain/，源库更新（mtime 变化）时自动重新解密。
+明文库缓存在 <项目>/.wxdump/plain/，源库更新（mtime 变化）时自动重新解密。
 """
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import subprocess
 from pathlib import Path
 
 from .key_derive import load_cached_keys
+from .paths import WORK_DIR
 
-WORK_DIR = Path.home() / ".wxdump"
 SNAPSHOT_ROOT = WORK_DIR / "snapshot"
 PLAIN_ROOT = WORK_DIR / "plain"
 
@@ -71,7 +71,7 @@ def get_enc_key(db_path: Path) -> str:
 
 
 def ensure_plain(db_path: Path) -> Path:
-    """确保该库有最新的明文解密副本，返回明文库路径（~/.wxdump/plain/<组>/<名>.db）。"""
+    """确保该库有最新的明文解密副本，返回明文库路径（<项目>/.wxdump/plain/<组>/<名>.db）。"""
     out = PLAIN_ROOT / db_path.parent.name / db_path.name
     if out.exists() and out.stat().st_mtime >= db_path.stat().st_mtime:
         return out

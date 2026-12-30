@@ -4,6 +4,7 @@ dist/
 # 本机导出的聊天记录（绝不入库）
 wxdump-exports/
 exports/
+export/
 *.zip
 
 # Python
@@ -11,7 +12,11 @@ __pycache__/
 *.pyc
 .venv/
 
-# 解密缓存 / 密钥（仅存在各机器 ~/.wxdump/，防御性排除）
+# 运行期数据目录：密钥 + 解密缓存 + 导出产物（项目内 .wxdump/）
+# 里面的东西等同于你全部聊天记录的钥匙，绝不入库
+.wxdump/
+# 兜底规则：任何路径下的密钥文件都不入库
 *.key
 passphrase*
 db_keys*
+media_key*

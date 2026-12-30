@@ -15,8 +15,9 @@ import tempfile
 from pathlib import Path
 
 from .elf_analyzer import find_runtime_base, select_hook_candidate
+from .paths import WORK_DIR
 
-CACHE_DIR = Path.home() / ".wxdump"
+CACHE_DIR = WORK_DIR
 PASSPHRASE_FILE = CACHE_DIR / "passphrase.json"
 
 GDB_SCRIPT_TEMPLATE = """\

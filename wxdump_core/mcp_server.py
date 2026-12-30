@@ -14,6 +14,8 @@ import json
 import sys
 from pathlib import Path
 
+from .paths import WORK_DIR
+
 PROTOCOL = "2024-11-05"
 
 TOOLS = [
@@ -49,8 +51,12 @@ TOOLS = [
                     ],
                 },
                 "formats": {"type": "array", "items": {"type": "string",
-                            "enum": ["csv", "txt", "docx", "db", "md", "jsonl"]},
+                            "enum": ["csv", "txt", "docx", "db", "md", "jsonl", "html"]},
                             "description": "导出格式（默认 ['txt','md']）"},
+                "with_images": {"type": "boolean",
+                                "description": "是否导出图片（解密本地 .dat 到 images/，HTML/DOCX 内嵌）"},
+                "image_variants": {"type": "string", "enum": ["best", "all"],
+                                   "description": "图片变体：best=最优可显示版本（默认），all=全部变体"},
             },
             "required": ["contacts"],
         },
@@ -95,7 +101,7 @@ def tool_export_chats(args: dict) -> dict:
     from .exporters import export_chat
     store = _store()
     formats = args.get("formats") or ["txt", "md"]
-    out_dir = Path.home() / ".wxdump" / "exports"
+    out_dir = WORK_DIR / "exports"
     targets_spec = args["contacts"]
     contacts = store.list_contacts()
     if targets_spec == "all":
@@ -114,10 +120,14 @@ def tool_export_chats(args: dict) -> dict:
         if missing:
             return _result_text(f"[!] 未找到联系人: {', '.join(missing)}")
     files = []
+    with_images = bool(args.get("with_images"))
+    image_variants = args.get("image_variants") or "best"
     for c in targets:
         messages = store.get_messages(c["wxid"])
+        media = store.media_library(c["wxid"]) if with_images else None
         files += export_chat(messages, c["name"], out_dir / c["wxid"], formats,
-                             self_wxid=store.self_wxid(), peer_wxid=c["wxid"])
+                             self_wxid=store.self_wxid(), peer_wxid=c["wxid"],
+                             media=media, image_variants=image_variants)
     return _result_text(f"已导出 {len(targets)} 个联系人，{len(files)} 个文件:\n"
                         + "\n".join(str(f) for f in files))
 
