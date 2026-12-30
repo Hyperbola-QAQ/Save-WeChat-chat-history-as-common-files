@@ -25,6 +25,29 @@ def safe_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())[:60] or "contact"
 
 
+def display_name(m: ChatMessage) -> str:
+    """发送者的可读名。
+
+    优先 sender_name（群成员/好友昵称），退回 sender。
+    agent 读导出结果时需要知道「谁在说话」——裸 wxid 无法判断。
+    """
+    return m.sender_name or m.sender
+
+
+def _strip_sender_prefix(text: str, sender: str) -> str:
+    """去掉消息体自带的「发送者: 」前缀。
+
+    微信把发送者前缀塞在 content 里，导出时又加了一层显示名，
+    结果变成「wxid_x: wxid_x: 内容」。这里剥掉重复的那层。
+    """
+    if not text:
+        return text
+    prefix = f"{sender}:"
+    if text.startswith(prefix):
+        return text[len(prefix):].lstrip("\n")
+    return text
+
+
 def export_chat(messages: list[ChatMessage], contact_name: str, out_dir: Path,
                 formats: list[str], voice_map: dict[int, bytes] | None = None,
                 self_wxid: str | None = None, peer_wxid: str | None = None,
@@ -109,12 +132,29 @@ def _append_asr(m: ChatMessage, transcripts: dict[int, str]) -> ChatMessage:
 
 def _pretty_sender(m: ChatMessage, self_wxid: str, peer_wxid: str | None,
                    contact_name: str) -> ChatMessage:
-    """发送者显示美化：本人→"我"，单聊对方→联系人名，群成员 wxid 原样保留。"""
+    """发送者显示美化：本人→"我"，单聊对方→联系人名。
+
+    ChatMessage.sender 保持原始 wxid（稳定标识符，程序可引用），
+    sender_name 承载可读名（昵称/联系人名/"我"）。
+    同时剥掉消息体里自带的「发送者: 」前缀，避免与显示名重复。
+    """
     if m.sender == self_wxid:
-        return dataclasses.replace(m, sender="我")
-    if peer_wxid and m.sender == peer_wxid:
-        return dataclasses.replace(m, sender=contact_name)
-    return m
+        shown = "我"
+    elif peer_wxid and m.sender == peer_wxid:
+        shown = contact_name
+    else:
+        shown = display_name(m)
+
+    # 消息体自带前缀时剥离（群消息前缀是 wxid，单聊也是 wxid，
+    # 昵称可能与 prefix 不一致，故原始 sender 与显示名两种都试）
+    text = m.text
+    for cand in (m.sender, shown):
+        stripped = _strip_sender_prefix(text, cand)
+        if stripped != text:
+            text = stripped
+            break
+
+    return dataclasses.replace(m, sender_name=shown, text=text)
 
 
 def _materialize_voices(messages: list[ChatMessage], out_dir: Path, voice_map: dict[int, bytes],
@@ -179,8 +219,49 @@ def _materialize_images(messages: list[ChatMessage], out_dir: Path, media,
         image_paths[idx] = paths
         rels = [str(p.relative_to(out_dir)) for p in paths]
         text = "[图片 ↓ " + "；".join(rels) + "]"
-        replaced.append(dataclasses.replace(m, text=text, images=rels))
+        # 图片元数据：agent 常需要先知道尺寸/类型再决定是否读取图片文件
+        meta = []
+        for p, (_p, variant, ext) in zip(paths, results):
+            item = {"path": str(p.relative_to(out_dir)), "variant": variant, "format": ext,
+                    "bytes": p.stat().st_size}
+            w, h = _image_size(p)
+            if w and h:
+                item["width"], item["height"] = w, h
+            meta.append(item)
+        replaced.append(dataclasses.replace(m, text=text, images=rels, image_meta=meta))
     return replaced, out_files, image_paths
+
+
+def _image_size(path: Path) -> tuple[int, int]:
+    """读取图片尺寸（纯 stdlib 解析文件头，失败返回 (0, 0)）。
+
+    不依赖 Pillow——尺寸对 agent 判断「要不要读这张图」很关键，
+    但不值得为此引入依赖或全量解码。
+    """
+    try:
+        data = path.read_bytes()[:32]
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        if data[:2] == b"\xff\xd8":  # JPEG：扫描 SOF 标记
+            raw = path.read_bytes()
+            i = 2
+            while i < len(raw) - 9:
+                if raw[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = raw[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                              0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h = int.from_bytes(raw[i + 5:i + 7], "big")
+                    w = int.from_bytes(raw[i + 7:i + 9], "big")
+                    return w, h
+                seg = int.from_bytes(raw[i + 2:i + 4], "big")
+                i += 2 + seg
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0, 0
 
 
 def pack_zip(files: list[Path], zip_path: Path) -> Path:
@@ -205,15 +286,16 @@ def pack_zip(files: list[Path], zip_path: Path) -> Path:
 def _export_csv(messages: list[ChatMessage], path: Path, name: str) -> Path:
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["时间", "发送者", "类型", "内容"])
+        # 发送者拆成「昵称」+「wxid」两列：前者可读，后者可程序引用
+        writer.writerow(["时间", "发送者", "发送者wxid", "类型", "内容"])
         for m in messages:
-            writer.writerow([m.time_str, m.sender, m.type_name, m.text])
+            writer.writerow([m.time_str, display_name(m), m.sender, m.type_name, m.text])
     return path
 
 
 def _export_txt(messages: list[ChatMessage], path: Path, name: str) -> Path:
     lines = [f"与 {name} 的聊天记录（共 {len(messages)} 条）", "=" * 40, ""]
-    lines += [f"[{m.time_str}] {m.sender}: {m.text}" for m in messages]
+    lines += [f"[{m.time_str}] {display_name(m)}: {m.text}" for m in messages]
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
 
@@ -224,7 +306,7 @@ def _export_md(messages: list[ChatMessage], path: Path, name: str) -> Path:
         header = f"# 与 {name} 的聊天记录\n\n共 {len(messages)} 条消息 | 时间范围 {t0} ~ {t1}\n\n---\n\n"
     else:
         header = f"# 与 {name} 的聊天记录\n\n（无消息）\n\n"
-    body = "".join(f"[{m.time_str}] {m.sender}: {m.text}\n" for m in messages)
+    body = "".join(f"[{m.time_str}] {display_name(m)}: {m.text}\n" for m in messages)
     path.write_text(header + body, encoding="utf-8")
     return path
 
@@ -242,10 +324,11 @@ def _export_db(messages: list[ChatMessage], path: Path, name: str,
     """语音以 BLOB 存入 voice 列（wav 字节，无 pilk 时为规范化 silk 字节）。"""
     path.unlink(missing_ok=True)
     conn = sqlite3.connect(path)
+    # sender = 可读昵称，sender_wxid = 原始 wxid（稳定标识符，可程序引用）
     conn.execute("CREATE TABLE messages ("
                  "id INTEGER PRIMARY KEY, time TEXT, timestamp INTEGER, sender TEXT, "
-                 "type TEXT, type_code INTEGER, content TEXT, voice BLOB, transcript TEXT, "
-                 "images TEXT)")
+                 "sender_wxid TEXT, type TEXT, type_code INTEGER, content TEXT, "
+                 "voice BLOB, transcript TEXT, images TEXT)")
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("INSERT INTO meta VALUES ('contact', ?)", (name,))
     conn.execute("INSERT INTO meta VALUES ('count', ?)", (str(len(messages)),))
@@ -258,9 +341,10 @@ def _export_db(messages: list[ChatMessage], path: Path, name: str,
             blob = voice_paths[m.server_id].read_bytes()
         asr = (transcripts or {}).get(m.server_id)
         conn.execute(
-            "INSERT INTO messages (time, timestamp, sender, type, type_code, content, "
-            "voice, transcript, images) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (m.time_str, m.timestamp, m.sender, m.type_name, m.msg_type, m.text, blob, asr,
+            "INSERT INTO messages (time, timestamp, sender, sender_wxid, type, type_code, "
+            "content, voice, transcript, images) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (m.time_str, m.timestamp, display_name(m), m.sender, m.type_name, m.msg_type,
+             m.text, blob, asr,
              ";".join(m.images) if m.images else None),
         )
     conn.commit()
@@ -330,9 +414,9 @@ def _export_html(messages: list[ChatMessage], path: Path, name: str,
             if m.msg_type == 3:
                 text = "[图片]"
         parts.append(
-            f'<div class="m{" me" if m.sender == "我" else ""}">'
+            f'<div class="m{" me" if display_name(m) == "我" else ""}">'
             f'<span class="t">[{_html_escape(m.time_str)}]</span>'
-            f'<span class="s">{_html_escape(m.sender)}:</span> {text}{voice_html}{asr_html}{img_html}</div>\n')
+            f'<span class="s">{_html_escape(display_name(m))}:</span> {text}{voice_html}{asr_html}{img_html}</div>\n')
     parts.append("</div></body></html>\n")
     path.write_text("".join(parts), encoding="utf-8")
     return path
@@ -428,7 +512,7 @@ def _export_docx(messages: list[ChatMessage], path: Path, name: str,
     media: list[tuple[str, bytes]] = []      # (扩展名, 图片字节)
     rels: list[str] = []                      # document.xml.rels 条目
     for idx, m in enumerate(messages):
-        body.append(_para(f"[{m.time_str}] {m.sender}: {m.text}"))
+        body.append(_para(f"[{m.time_str}] {display_name(m)}: {m.text}"))
         for p in (image_paths or {}).get(idx, []):
             try:
                 data = p.read_bytes()

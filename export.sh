@@ -204,25 +204,47 @@ if "--root" in sys.argv:
     root = Path(sys.argv[sys.argv.index("--root") + 1]).expanduser()
 
 sys.path.insert(0, ".")
-live = set()
+live = {}
 try:
     from wxdump_core.chat_store import ChatStore
     s = ChatStore(custom_root=root)
-    live = {c["wxid"] for c in s.list_contacts()}
+    live = {c["wxid"]: c["name"] for c in s.list_contacts()}
 except Exception as e:
     print(f"[!] 无法读取当前会话列表，跳过清理: {e}")
     sys.exit(0)
 
+import re as _re
+
+def _safe(name: str) -> str:
+    return _re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())[:60] or "contact"
+
 removed = 0
 for d in sorted(out.iterdir() if out.is_dir() else []):
-    if not d.is_dir() or d.name in live:
+    if not d.is_dir():
         continue
-    if not any(d.glob("*.html")):
-        continue          # 不是本工具生成的会话目录，保守起见不动
-    shutil.rmtree(d, ignore_errors=True)
-    print(f"    已删除残留会话目录: {d.name}")
-    removed += 1
-print(f"    共清理 {removed} 个残留会话目录")
+    if d.name not in live:
+        # 源库中已不存在的会话 → 整个目录都是残留
+        if not any(d.glob("*.html")):
+            continue      # 不是本工具生成的会话目录，保守起见不动
+        shutil.rmtree(d, ignore_errors=True)
+        print(f"    已删除残留会话目录: {d.name}")
+        removed += 1
+        continue
+
+    # 会话还在，但群/好友改过名 → 目录里留着旧文件名前缀的旧产物。
+    # 只保留当前会话名对应的那一套，其余按旧名删除。
+    cur = f"{_safe(live[d.name])}-聊天记录"
+    for f in list(d.glob("*")):
+        if f.is_dir():
+            continue
+        stem = f.name.rsplit(".", 1)[0]
+        if stem == cur:
+            continue
+        if stem.endswith("-聊天记录"):   # 只动本工具生成的文件，不碰用户自放的文件
+            f.unlink(missing_ok=True)
+            print(f"    已删除改名残留: {f.relative_to(out)}")
+            removed += 1
+print(f"    共清理 {removed} 个残留")
 PYEOF
 fi
 
@@ -239,9 +261,11 @@ if "--root" in sys.argv:
 
 sys.path.insert(0, ".")
 names, counts = {}, {}
+account_name = ""
 try:
     from wxdump_core.chat_store import ChatStore
     s = ChatStore(custom_root=root)
+    account_name = s.account.name
     for c in s.list_contacts():
         names[c["wxid"]] = c["name"]
         counts[c["wxid"]] = c["msg_count"]
@@ -256,13 +280,65 @@ for d in sorted(out.iterdir() if out.is_dir() else []):
     if not htmls:
         continue
     wxid = d.name
+    img_dir = d / "images"
+    imgs = sorted(p.name for p in img_dir.glob("*")) if img_dir.is_dir() else []
+    formats = {}
+    for ext in ("csv", "txt", "md", "html", "docx", "db", "jsonl"):
+        hit = sorted(d.glob(f"*.{ext}"))
+        if hit:
+            formats[ext] = hit[0].name
     sessions.append({
         "name": names.get(wxid, wxid),
         "wxid": wxid,
         "count": counts.get(wxid, 0),
         "html": htmls[0].name,
-        "imgs": len(list((d / "images").glob("*"))) if (d / "images").is_dir() else 0,
+        "imgs": len(imgs),
+        "formats": formats,
     })
+
+# ---------- manifest.json（机器可读，供 agent 直接消费）----------
+import json
+from datetime import datetime
+
+manifest = {
+    "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "account": account_name,
+    "session_count": len(sessions),
+    "message_count": sum(x["count"] for x in sessions),
+    "image_count": sum(x["imgs"] for x in sessions),
+    "schema": {
+        "jsonl": {
+            "time": "本地时间 YYYY-MM-DD HH:MM:SS",
+            "timestamp": "Unix 秒级时间戳",
+            "server_id": "微信侧稳定消息 ID（可用于去重/增量更新）",
+            "sender": "发送者原始 wxid（稳定标识符）",
+            "sender_name": "发送者可读昵称",
+            "type": "消息类型名",
+            "type_code": "微信内部类型码",
+            "content": "消息正文（图片消息为 [图片 ↓ 相对路径]）",
+            "images": "图片相对路径数组",
+            "image_meta": "图片元数据：path/variant/format/bytes/width/height",
+        },
+        "csv": {"columns": ["时间", "发送者", "发送者wxid", "类型", "内容"]},
+        "db": {"table": "messages",
+               "columns": ["time", "timestamp", "sender", "sender_wxid", "type",
+                           "type_code", "content", "voice", "transcript", "images"]},
+    },
+    "sessions": [
+        {
+            "name": x["name"],
+            "wxid": x["wxid"],
+            "message_count": x["count"],
+            "image_count": x["imgs"],
+            "dir": x["wxid"],
+            "files": x["formats"],
+        }
+        for x in sessions
+    ],
+}
+(out / "manifest.json").write_text(
+    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+print(f"[+] 机器可读索引: {out / 'manifest.json'}")
 
 rows = "\n".join(
     f'<tr><td class="n">{html.escape(x["name"])}</td>'

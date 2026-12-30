@@ -67,6 +67,27 @@ python3 test_smoke.py       # 冒烟测试
 - 新增导出格式：在 `exporters.py` 里加 `_export_xxx()`，并注册到 `FORMATS`。
 - 改完跑 `python3 test_smoke.py`，确保 7 项冒烟测试通过。
 
+### 导出格式的 agent 友好性约定
+
+导出产物的主要消费者是 AI agent，不是人。约定：
+
+- **发送者必须可读**：`ChatMessage.sender` 保留原始 wxid（稳定标识符，供程序引用），
+  `sender_name` 承载可读昵称。渲染一律用 `exporters.display_name(m)`，
+  不要直接用 `m.sender`。
+- **昵称来自 `ChatStore.name_map()`**：群成员不在 `contact.username` 直查范围内，
+  要经 `chat_room.id → chatroom_member.room_id → member_id → contact.id` 三级关联。
+  本机实测 1192/1192 群成员可解析。改动时别把这层关联删掉。
+- **消息体自带「发送者: 」前缀**：微信把发送者塞在 content 里，渲染层又加一层显示名，
+  会变成 `wxid_x: wxid_x: 内容`。用 `_strip_sender_prefix()` 剥掉。
+- **稳定 ID 要带出来**：`server_id` 是微信侧消息 ID，JSONL / DB 都要带，
+  agent 用它做去重、增量更新、跨会话引用。
+- **图片要有元数据**：`image_meta` 含 path/variant/format/bytes/width/height，
+  让 agent 能先按尺寸筛选再决定读不读图。
+- **全局索引**：`export.sh` 生成 `manifest.json`（会话清单 + 消息数 + 图片数 +
+  字段 schema），这是 agent 的入口，比遍历目录快得多。
+- **给人看的格式别用于程序化分析**：HTML / DOCX 是给人看的，agent 应优先
+  JSONL（流式）或 SQLite（可查询）。
+
 ## 安全边界
 
 - `.wxdump/` 目录含密钥与解密后的明文聊天记录，**绝不入库**（`.gitignore` 已排除）。

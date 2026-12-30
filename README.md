@@ -94,7 +94,8 @@
 ```
 
 `export.sh` **不需要微信在线、不需要 gdb、不需要 sudo**——它复用 `.wxdump/` 下已缓存的密钥，
-全程离线解密本地数据库。产物含 `export/index.html` 索引页，浏览器打开即可逐个会话查看。
+全程离线解密本地数据库。产物含 `export/index.html` 索引页（人看）和
+`export/manifest.json`（机器读），浏览器打开索引页即可逐个会话查看。
 
 常用选项：
 
@@ -106,8 +107,44 @@
 ./export.sh --all-variants              # 图片导全部变体（高清/原图/缩略图）
 ./export.sh --with-voice                # 同时导出语音音频
 ./export.sh --zip                       # 额外打包 zip
+./export.sh --prune                     # 删除源库已不存在的会话残留目录
 ./export.sh --clean                     # 导出前清空输出目录（需确认）
 ```
+
+**导出语义**：全量重新生成 + 同名覆盖，**不是增量追加**。每个会话的
+txt/csv/html/docx/db/jsonl 都按当前源库数据重写——新消息自动出现，微信里删掉的
+消息随之消失。唯一不自动清理的是「源库中已不存在的会话」目录，用 `--prune` 删除。
+
+### 给 AI / 脚本消费的产物
+
+| 产物 | 用途 |
+|---|---|
+| `manifest.json` | 全局总索引：会话清单、消息数、图片数、字段 schema |
+| `<会话>.jsonl` | 每行一条 JSON，**推荐给 agent** |
+| `<会话>.db` | SQLite，做筛选/聚合用 |
+| `<会话>.csv` | 表格工具（注意内容含换行，物理行数≠消息数） |
+| `<会话>.html` / `.docx` | 给人看，**不要**用于程序化分析 |
+
+JSONL 每条消息的字段：
+
+```json
+{
+  "time": "2026-12-07 11:41:47", "timestamp": 1796614877,
+  "server_id": 2376032954354790321,
+  "sender": "wxid_4hq2ws9ytv7v22", "sender_name": "sting",
+  "type": "文本", "type_code": 1, "content": "消息正文",
+  "images": ["images/xxx.jpg"],
+  "image_meta": [{"path": "images/xxx.jpg", "variant": "thumb",
+                  "format": "jpg", "bytes": 22605, "width": 210, "height": 280}]
+}
+```
+
+- `sender` 是原始 wxid（稳定标识符，可程序引用），`sender_name` 是可读昵称。
+  群成员昵称从 `contact.db` 关联解析（`chat_room.id → chatroom_member → contact`），
+  覆盖率 100%。**判断「谁在说话」用 `sender_name`。**
+- `server_id` 是微信侧稳定消息 ID，可用于去重、增量更新、跨会话引用。
+- `image_meta` 带尺寸与字节数——先看尺寸再决定要不要读图，
+  缩略图（`_t` 后缀）通常无阅读价值。
 
 **手动方式：**
 
