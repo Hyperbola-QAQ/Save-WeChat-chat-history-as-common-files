@@ -38,6 +38,7 @@ cat <<'USAGE'
   --with-voice       导出语音为音频文件（voice/ 子目录）
   --zip              额外打包一个 zip
   --clean            导出前清空输出目录（需二次确认）
+  --prune            删除输出目录中「源库已不存在」的会话残留目录
   --root DIR         微信数据目录（xwechat_files 父目录，默认自动发现）
   --check            只做体检，不导出
   -h, --help         本帮助
@@ -46,6 +47,11 @@ cat <<'USAGE'
   * 复用 .wxdump/ 下已缓存的密钥（passphrase / db_keys / media_key），
     不会重新抓密钥，因此不需要微信在线、不需要 gdb、不需要 sudo。
   * 微信正在运行时可拿到最新数据（脚本会先刷新明文缓存再导出）。
+  * 导出是「全量重新生成 + 同名覆盖」，不是增量追加：
+    每个会话的 txt/csv/html/docx/db/jsonl 都会按当前源库数据重写，
+    新消息自动出现，旧消息若在微信里被删除也会随之消失。
+  * 唯一不会自动清理的是「源库中已不存在的会话」——它的目录会留在输出目录里，
+    需要时用 --prune 删除。
 USAGE
 }
 
@@ -57,6 +63,7 @@ ALL_VARIANTS=0
 WITH_VOICE=0
 MAKE_ZIP=0
 DO_CLEAN=0
+DO_PRUNE=0
 CHECK_ONLY=0
 ROOT=""
 
@@ -70,6 +77,7 @@ while [ $# -gt 0 ]; do
         --with-voice)  WITH_VOICE=1; shift ;;
         --zip)         MAKE_ZIP=1; shift ;;
         --clean)       DO_CLEAN=1; shift ;;
+        --prune)       DO_PRUNE=1; shift ;;
         --check)       CHECK_ONLY=1; shift ;;
         -h|--help)     usage; exit 0 ;;
         *)             bad "未知选项: $1"; usage; exit 1 ;;
@@ -183,7 +191,42 @@ python3 wxdump.py export "${EXPORT_ARGS[@]}"
 rc=$?
 [ $rc -ne 0 ] && die "导出失败（退出码 $rc）"
 
-# ---------- 6) 统计 + 生成索引页 ----------
+# ---------- 6) 清理源库中已不存在的会话残留 ----------
+if [ "$DO_PRUNE" = "1" ]; then
+    say "清理会话残留目录"
+    python3 - "$OUT" "${ROOT_ARG[@]}" <<'PYEOF'
+import shutil, sys
+from pathlib import Path
+
+out = Path(sys.argv[1]).resolve()
+root = None
+if "--root" in sys.argv:
+    root = Path(sys.argv[sys.argv.index("--root") + 1]).expanduser()
+
+sys.path.insert(0, ".")
+live = set()
+try:
+    from wxdump_core.chat_store import ChatStore
+    s = ChatStore(custom_root=root)
+    live = {c["wxid"] for c in s.list_contacts()}
+except Exception as e:
+    print(f"[!] 无法读取当前会话列表，跳过清理: {e}")
+    sys.exit(0)
+
+removed = 0
+for d in sorted(out.iterdir() if out.is_dir() else []):
+    if not d.is_dir() or d.name in live:
+        continue
+    if not any(d.glob("*.html")):
+        continue          # 不是本工具生成的会话目录，保守起见不动
+    shutil.rmtree(d, ignore_errors=True)
+    print(f"    已删除残留会话目录: {d.name}")
+    removed += 1
+print(f"    共清理 {removed} 个残留会话目录")
+PYEOF
+fi
+
+# ---------- 7) 统计 + 生成索引页 ----------
 say "生成索引页"
 python3 - "$OUT" "${ROOT_ARG[@]}" <<'PYEOF'
 import html, sys
@@ -258,7 +301,7 @@ page = f"""<!DOCTYPE html>
 print(f"[+] 索引页: {out / 'index.html'}")
 PYEOF
 
-# ---------- 7) 汇总 ----------
+# ---------- 8) 汇总 ----------
 say "导出完成"
 python3 - "$OUT" <<'PYEOF'
 import sys
