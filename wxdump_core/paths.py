@@ -49,6 +49,36 @@ def _resolve_home() -> Path:
 #: 运行期数据根目录
 WORK_DIR = _resolve_home()
 
+#: 运行期子目录（全部含密钥/明文聊天记录，权限收紧到 700）
+PRIVATE_DIRS = ("plain", "snapshot", "locks", "transcripts", "asr-models",
+                "exports", "web-exports")
+
+
+def _harden_work_dir() -> None:
+    """把运行期目录权限收紧到 700 —— 里面是解密后的聊天记录与密钥。
+
+    只对目录本身 chmod，不动已有文件的权限（文件各自在写入时设 600）。
+    """
+    try:
+        os.chmod(WORK_DIR, 0o700)
+    except OSError:
+        pass
+    for name in PRIVATE_DIRS:
+        base = WORK_DIR / name
+        if not base.is_dir():
+            continue
+        # 递归收紧：导出产物下还有会话目录、images/ 等二级子目录
+        for path in (base, *base.rglob("*")):
+            if not path.is_dir():
+                continue
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+
+
+_harden_work_dir()
+
 
 def work_path(*parts: str) -> Path:
     """拼接运行期数据目录下的路径。"""

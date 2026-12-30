@@ -28,6 +28,9 @@ DEFAULT_ROOTS = [
 
 KIND_NAMES = {"friend": "好友", "chatroom": "群聊", "official": "公众号", "other": "其他"}
 
+#: 哨兵：区分「尚未计算」与「计算结果为 None」
+_UNSET = object()
+
 
 @dataclass
 class Account:
@@ -91,6 +94,7 @@ class ChatStore:
             )
         self.account = account or self.accounts[0]
         self._contact_cache: list[dict] | None = None
+        self._media_key_cached = _UNSET
 
     # ---------- 就绪状态 ----------
 
@@ -242,9 +246,15 @@ class ChatStore:
     # ---------- 媒体（图片） ----------
 
     def media_key(self):
-        """账号级媒体密钥（用于解密本地图片 .dat）。没有 kvcomm 时返回 None。"""
+        """账号级媒体密钥（用于解密本地图片 .dat）。没有 kvcomm 时返回 None。
+
+        结果在实例内缓存：验真要解密样本文件，逐会话重复验真会白跑几十次。
+        """
+        if self._media_key_cached is not _UNSET:
+            return self._media_key_cached
         from .media import load_media_key
-        return load_media_key(self.account.wxid, account_dir=self.account.user_dir)
+        self._media_key_cached = load_media_key(self.account.wxid, account_dir=self.account.user_dir)
+        return self._media_key_cached
 
     def media_library(self, session_wxid: str):
         """某会话的本地图片库；密钥不可用时返回 None。"""

@@ -87,6 +87,28 @@
 ./start.sh        # 依赖检查+自动安装、权限放行、启动界面并自动打开浏览器
 ```
 
+**抓完密钥后，日常导出只需一条命令：**
+
+```bash
+./export.sh       # 用既有密钥导出全部聊天记录（全部格式 + 图片）到 ./export/
+```
+
+`export.sh` **不需要微信在线、不需要 gdb、不需要 sudo**——它复用 `.wxdump/` 下已缓存的密钥，
+全程离线解密本地数据库。产物含 `export/index.html` 索引页，浏览器打开即可逐个会话查看。
+
+常用选项：
+
+```bash
+./export.sh --check                     # 只体检，不导出
+./export.sh --formats csv,txt,md        # 指定格式
+./export.sh --out ~/备份/聊天记录        # 指定输出目录
+./export.sh --no-images                 # 不导图片
+./export.sh --all-variants              # 图片导全部变体（高清/原图/缩略图）
+./export.sh --with-voice                # 同时导出语音音频
+./export.sh --zip                       # 额外打包 zip
+./export.sh --clean                     # 导出前清空输出目录（需确认）
+```
+
 **手动方式：**
 
 ```bash
