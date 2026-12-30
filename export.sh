@@ -38,7 +38,8 @@ cat <<'USAGE'
   --with-voice       导出语音为音频文件（voice/ 子目录）
   --zip              额外打包一个 zip
   --clean            导出前清空输出目录（需二次确认）
-  --prune            删除输出目录中「源库已不存在」的会话残留目录
+  --prune            清理输出目录残留：源库已不存在的会话目录、改名后的旧产物、
+                     以及没有被任何记录引用的孤儿图片
   --root DIR         微信数据目录（xwechat_files 父目录，默认自动发现）
   --check            只做体检，不导出
   -h, --help         本帮助
@@ -50,8 +51,8 @@ cat <<'USAGE'
   * 导出是「全量重新生成 + 同名覆盖」，不是增量追加：
     每个会话的 txt/csv/html/docx/db/jsonl 都会按当前源库数据重写，
     新消息自动出现，旧消息若在微信里被删除也会随之消失。
-  * 唯一不会自动清理的是「源库中已不存在的会话」——它的目录会留在输出目录里，
-    需要时用 --prune 删除。
+  * 唯一不会自动清理的是「源库中已不存在的会话」和「上一轮导出遗留的孤儿图片」
+    （例如微信补齐原图后，旧缩略图文件会失去引用），需要时用 --prune 清理。
 USAGE
 }
 
@@ -193,9 +194,12 @@ rc=$?
 
 # ---------- 6) 清理源库中已不存在的会话残留 ----------
 if [ "$DO_PRUNE" = "1" ]; then
-    say "清理会话残留目录"
+    say "清理会话残留与孤儿图片"
     python3 - "$OUT" "${ROOT_ARG[@]}" <<'PYEOF'
-import shutil, sys
+import json as _json
+import shutil
+import sqlite3 as _sqlite3
+import sys
 from pathlib import Path
 
 out = Path(sys.argv[1]).resolve()
@@ -218,7 +222,88 @@ import re as _re
 def _safe(name: str) -> str:
     return _re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())[:60] or "contact"
 
+# ---------- 图片级清理：删掉「没有任何记录引用」的孤儿图片 ----------
+# 产生原因：某一轮导出时微信本地只有缩略图（文件名为 xxx_t.jpg），
+# 下一轮补齐原图后改名为 xxx.jpg，旧的缩略图就变成了没人引用的孤儿。
+_IMG_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".wxgf"}
+
+
+def _referenced_images(d: Path) -> tuple[set[str], bool]:
+    """收集该会话产物中真正被引用的图片文件名。
+
+    返回 (引用集合, 是否拿到可信来源)。可信来源 = 至少成功解析了一个
+    jsonl 记录，或成功查询了一次 db。没有可信来源时调用方必须跳过删除。
+    """
+    refs: set[str] = set()
+    trusted = False
+
+    for jf in sorted(d.glob("*-聊天记录.jsonl")):
+        parsed = 0
+        try:
+            with jf.open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = _json.loads(line)
+                    except ValueError:
+                        continue
+                    parsed += 1
+                    for p in rec.get("images") or []:
+                        refs.add(Path(p).name)
+                    for m in rec.get("image_meta") or []:
+                        p = m.get("path")
+                        if p:
+                            refs.add(Path(p).name)
+        except OSError:
+            continue
+        if parsed:
+            trusted = True
+
+    for dbf in sorted(d.glob("*-聊天记录.db")):
+        try:
+            con = _sqlite3.connect(f"file:{dbf}?mode=ro", uri=True)
+            for (col,) in con.execute("SELECT images FROM messages WHERE images IS NOT NULL"):
+                if not col:
+                    continue
+                try:
+                    items = _json.loads(col)
+                except ValueError:
+                    continue
+                for p in items or []:
+                    refs.add(Path(p).name)
+            con.close()
+            trusted = True
+        except Exception:
+            continue
+
+    return refs, trusted
+
+
+def _prune_orphan_images(d: Path) -> int:
+    """删除会话 images/ 下未被任何记录引用的图片文件。返回删除数量。"""
+    img_dir = d / "images"
+    if not img_dir.is_dir():
+        return 0
+    refs, trusted = _referenced_images(d)
+    if not trusted:
+        print(f"    跳过 {d.name} 的图片清理：没有可读的 jsonl/db 引用来源")
+        return 0
+    n = 0
+    for f in sorted(img_dir.iterdir()):
+        if not f.is_file() or f.name in refs:
+            continue
+        if f.suffix.lower() not in _IMG_EXT:
+            continue      # 不碰非图片文件
+        f.unlink(missing_ok=True)
+        print(f"    已删除孤儿图片: {f.relative_to(out)}")
+        n += 1
+    return n
+
+
 removed = 0
+orphan_imgs = 0
 for d in sorted(out.iterdir() if out.is_dir() else []):
     if not d.is_dir():
         continue
@@ -244,7 +329,11 @@ for d in sorted(out.iterdir() if out.is_dir() else []):
             f.unlink(missing_ok=True)
             print(f"    已删除改名残留: {f.relative_to(out)}")
             removed += 1
-print(f"    共清理 {removed} 个残留")
+
+    # 图片级孤儿清理（在改名残留清理之后做，避免旧 jsonl 的引用把孤儿留住）
+    orphan_imgs += _prune_orphan_images(d)
+
+print(f"    共清理 {removed} 个残留，{orphan_imgs} 个孤儿图片")
 PYEOF
 fi
 
