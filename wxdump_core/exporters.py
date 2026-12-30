@@ -2,6 +2,8 @@
 
 DOCX 通过 zipfile + 手写最小 OOXML 结构生成，无需 python-docx。
 语音导出为可选增强：传入 voice_map 时，type=34 消息导出音频文件并在文本中引用。
+图片导出为可选增强：传入 media（MediaLibrary）时，type=3 消息解密落盘到 images/
+子目录并在文本中引用；HTML 内嵌 <img>，DOCX 内嵌图片本体。
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ def export_chat(messages: list[ChatMessage], contact_name: str, out_dir: Path,
                 self_wxid: str | None = None, peer_wxid: str | None = None,
                 transcripts: dict[int, str] | None = None,
                 transcribe: bool = False, asr_model: str = "small",
+                media=None, image_variants: str = "best",
                 progress=None) -> list[Path]:
     """把一个联系人的消息导出为指定格式，返回生成的文件列表。
 
@@ -38,6 +41,9 @@ def export_chat(messages: list[ChatMessage], contact_name: str, out_dir: Path,
     群聊成员 wxid 原样保留）。
     transcripts: {server_id: 转写文本}（来自 transcribe.transcribe_voices），
     语音条目下附「↳ 转文字: …」。
+    media: MediaLibrary（来自 ChatStore.media_library）。提供时解密导出图片，
+    落盘到 images/ 子目录，文本渲染为 [图片 ↓ images/xxx.jpg]。
+    image_variants: "best" 只导最优可显示版本，"all" 导出全部变体。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     base = f"{safe_filename(contact_name)}-聊天记录"
@@ -63,6 +69,12 @@ def export_chat(messages: list[ChatMessage], contact_name: str, out_dir: Path,
             transcripts = {**(transcripts or {}), **fresh}
             messages = [_append_asr(m, transcripts) for m in messages]
 
+    image_paths: dict[int, list[Path]] = {}
+    if media is not None:
+        messages, image_files, image_paths = _materialize_images(
+            messages, out_dir, media, variants=image_variants)
+        files.extend(image_files)
+
     for fmt in formats:
         fmt = fmt.lower().strip(".")
         if fmt == "csv":
@@ -70,7 +82,8 @@ def export_chat(messages: list[ChatMessage], contact_name: str, out_dir: Path,
         elif fmt == "txt":
             files.append(_export_txt(messages, out_dir / f"{base}.txt", contact_name))
         elif fmt == "docx" or fmt == "word":
-            files.append(_export_docx(messages, out_dir / f"{base}.docx", contact_name))
+            files.append(_export_docx(messages, out_dir / f"{base}.docx", contact_name,
+                                      image_paths=image_paths))
         elif fmt == "db":
             files.append(_export_db(messages, out_dir / f"{base}.db", contact_name,
                                     voice_paths=voice_paths, transcripts=transcripts))
@@ -138,11 +151,52 @@ def _materialize_voices(messages: list[ChatMessage], out_dir: Path, voice_map: d
     return replaced, out_files, voice_paths
 
 
+def _materialize_images(messages: list[ChatMessage], out_dir: Path, media,
+                        variants: str = "best"
+                        ) -> tuple[list[ChatMessage], list[Path], dict[int, list[Path]]]:
+    """解密图片并落盘到 images/。
+
+    返回 (文本替换后的消息, 图片文件列表, {消息下标: 图片绝对路径})。
+    消息的 images 字段存相对 out_dir 的路径（如 images/xxx.jpg）。
+    """
+    out_files: list[Path] = []
+    replaced: list[ChatMessage] = []
+    image_paths: dict[int, list[Path]] = {}
+    for idx, m in enumerate(messages):
+        if not m.media_stem:
+            replaced.append(m)
+            continue
+        try:
+            results = media.extract(m.media_stem, out_dir, m.timestamp, variants=variants)
+        except (OSError, ValueError):
+            replaced.append(m)
+            continue
+        if not results:
+            replaced.append(m)
+            continue
+        paths = [p for p, _variant, _ext in results]
+        out_files.extend(paths)
+        image_paths[idx] = paths
+        rels = [str(p.relative_to(out_dir)) for p in paths]
+        text = "[图片 ↓ " + "；".join(rels) + "]"
+        replaced.append(dataclasses.replace(m, text=text, images=rels))
+    return replaced, out_files, image_paths
+
+
 def pack_zip(files: list[Path], zip_path: Path) -> Path:
+    """打包导出产物：保留相对目录结构（聊天记录与 images/ 一起进包）。
+
+    保留结构后，HTML 里 images/xxx.jpg 的相对引用在解包后依然有效。
+    """
     zip_path.parent.mkdir(parents=True, exist_ok=True)
+    root = zip_path.parent
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in files:
-            zf.write(f, f.name)
+            try:
+                arcname = f.relative_to(root)
+            except ValueError:
+                arcname = Path(f.name)
+            zf.write(f, str(arcname))
     return zip_path
 
 
@@ -190,7 +244,8 @@ def _export_db(messages: list[ChatMessage], path: Path, name: str,
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE messages ("
                  "id INTEGER PRIMARY KEY, time TEXT, timestamp INTEGER, sender TEXT, "
-                 "type TEXT, type_code INTEGER, content TEXT, voice BLOB, transcript TEXT)")
+                 "type TEXT, type_code INTEGER, content TEXT, voice BLOB, transcript TEXT, "
+                 "images TEXT)")
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("INSERT INTO meta VALUES ('contact', ?)", (name,))
     conn.execute("INSERT INTO meta VALUES ('count', ?)", (str(len(messages)),))
@@ -203,9 +258,10 @@ def _export_db(messages: list[ChatMessage], path: Path, name: str,
             blob = voice_paths[m.server_id].read_bytes()
         asr = (transcripts or {}).get(m.server_id)
         conn.execute(
-            "INSERT INTO messages (time, timestamp, sender, type, type_code, content, voice, transcript) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (m.time_str, m.timestamp, m.sender, m.type_name, m.msg_type, m.text, blob, asr),
+            "INSERT INTO messages (time, timestamp, sender, type, type_code, content, "
+            "voice, transcript, images) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (m.time_str, m.timestamp, m.sender, m.type_name, m.msg_type, m.text, blob, asr,
+             ";".join(m.images) if m.images else None),
         )
     conn.commit()
     conn.close()
@@ -225,6 +281,7 @@ _HTML_HEAD = """<!DOCTYPE html>
  .t{{color:#999;font-size:12px;margin-right:8px}} .s{{font-weight:600}}
  audio{{height:32px;vertical-align:middle;max-width:260px}}
  .asr{{color:#555;font-size:13px;background:#f0f3f7;border-radius:6px;padding:4px 10px;margin-top:4px}}
+ img.chat-img{{max-width:340px;max-height:480px;border-radius:6px;border:1px solid #e6e8eb;display:block;margin-top:6px}}
 </style></head><body><div class="wrap">
 <h1>{title}</h1>
 <p class="sub">{sub}</p>
@@ -265,10 +322,17 @@ def _export_html(messages: list[ChatMessage], path: Path, name: str,
             text = label
         else:
             text = _html_escape(m.text)
+        img_html = ""
+        if m.images:
+            img_html = "".join(
+                f'<img class="chat-img" src="{_html_escape(p)}" alt="图片" loading="lazy">'
+                for p in m.images)
+            if m.msg_type == 3:
+                text = "[图片]"
         parts.append(
             f'<div class="m{" me" if m.sender == "我" else ""}">'
             f'<span class="t">[{_html_escape(m.time_str)}]</span>'
-            f'<span class="s">{_html_escape(m.sender)}:</span> {text}{voice_html}{asr_html}</div>\n')
+            f'<span class="s">{_html_escape(m.sender)}:</span> {text}{voice_html}{asr_html}{img_html}</div>\n')
     parts.append("</div></body></html>\n")
     path.write_text("".join(parts), encoding="utf-8")
     return path
@@ -289,6 +353,25 @@ _DOC_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>"""
 
+_DOC_IMAGE_CT = {
+    "png": '<Default Extension="png" ContentType="image/png"/>',
+    "jpeg": '<Default Extension="jpeg" ContentType="image/jpeg"/>',
+    "jpg": '<Default Extension="jpg" ContentType="image/jpeg"/>',
+    "gif": '<Default Extension="gif" ContentType="image/gif"/>',
+    "webp": '<Default Extension="webp" ContentType="image/webp"/>',
+}
+
+_DOC_NS = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"'
+)
+
+EMU_PER_INCH = 914400
+MAX_IMAGE_INCH = 5.0
+
 
 def _xml_escape(text: str) -> str:
     return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -301,18 +384,88 @@ def _para(text: str, bold: bool = False, size: int = 21) -> str:
             f'<w:r>{rpr}<w:t xml:space="preserve">{_xml_escape(text)}</w:t></w:r></w:p>')
 
 
-def _export_docx(messages: list[ChatMessage], path: Path, name: str) -> Path:
+def _emu_size(data: bytes) -> tuple[int, int]:
+    """按像素尺寸算 EMU（1 英寸 = 914400 EMU），宽度上限 MAX_IMAGE_INCH。"""
+    from .media import image_size
+    max_cx = int(MAX_IMAGE_INCH * EMU_PER_INCH)
+    size = image_size(data)
+    if not size:
+        return max_cx, int(max_cx * 0.75)
+    w, h = size
+    if w <= 0 or h <= 0:
+        return max_cx, int(max_cx * 0.75)
+    cx = min(max_cx, int(w * EMU_PER_INCH / 96))
+    return cx, max(1, int(cx * h / w))
+
+
+def _image_para(rid: str, idx: int, cx: int, cy: int) -> str:
+    """生成内嵌图片的 w:p 段落。"""
+    return (
+        '<w:p><w:pPr><w:spacing w:after="60"/></w:pPr><w:r><w:drawing>'
+        '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+        f'<wp:extent cx="{cx}" cy="{cy}"/>'
+        '<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+        f'<wp:docPr id="{idx}" name="图片{idx}"/>'
+        '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+        '<a:graphic><a:graphicData '
+        'uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        '<pic:pic>'
+        f'<pic:nvPicPr><pic:cNvPr id="{idx}" name="图片{idx}"/><pic:cNvPicPr/></pic:nvPicPr>'
+        f'<pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+        f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
+        '</pic:pic></a:graphicData></a:graphic>'
+        '</wp:inline></w:drawing></w:r></w:p>'
+    )
+
+
+def _export_docx(messages: list[ChatMessage], path: Path, name: str,
+                 image_paths: dict[int, list[Path]] | None = None) -> Path:
     body = [_para(f"与 {name} 的聊天记录", bold=True, size=36),
             _para(f"共 {len(messages)} 条消息", size=20)]
     if messages:
         body.append(_para(f"{messages[0].time_str} ~ {messages[-1].time_str}", size=20))
-    for m in messages:
+    media: list[tuple[str, bytes]] = []      # (扩展名, 图片字节)
+    rels: list[str] = []                      # document.xml.rels 条目
+    for idx, m in enumerate(messages):
         body.append(_para(f"[{m.time_str}] {m.sender}: {m.text}"))
+        for p in (image_paths or {}).get(idx, []):
+            try:
+                data = p.read_bytes()
+            except OSError:
+                continue
+            ext = p.suffix.lstrip(".").lower() or "png"
+            if ext == "jpg":
+                ext = "jpeg"          # 统一用标准扩展名，避免阅读器对 jpg 兼容性差异
+            if ext not in _DOC_IMAGE_CT:
+                continue
+            name_ = f"image{len(media) + 1}.{ext}"
+            rid = f"rIdImg{len(media) + 1}"
+            media.append((ext, data))
+            rels.append(f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org'
+                        f'/officeDocument/2006/relationships/image" Target="media/{name_}"/>')
+            cx, cy = _emu_size(data)
+            body.append(_image_para(rid, len(media), cx, cy))
+
     document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f'<w:document {_DOC_NS}>'
                 f'<w:body>{"".join(body)}<w:sectPr/></w:body></w:document>')
+    content_types = _DOC_CT
+    if media:
+        exts = {ext for ext, _ in media}
+        defaults = "".join(_DOC_IMAGE_CT[e] for e in sorted(exts))
+        content_types = content_types.replace(
+            '<Default Extension="xml" ContentType="application/xml"/>',
+            '<Default Extension="xml" ContentType="application/xml"/>' + defaults)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", _DOC_CT)
+        zf.writestr("[Content_Types].xml", content_types)
         zf.writestr("_rels/.rels", _DOC_RELS)
         zf.writestr("word/document.xml", document)
+        if rels:
+            doc_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        + "".join(rels) + '</Relationships>')
+            zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        for i, (ext, data) in enumerate(media, 1):
+            zf.writestr(f"word/media/image{i}.{ext}", data)
     return path

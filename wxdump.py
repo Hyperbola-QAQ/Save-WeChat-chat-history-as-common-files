@@ -49,6 +49,13 @@ def cmd_status(args) -> int:
     if not accounts:
         print("  [!] 未发现微信账号目录")
         return 1
+    from wxdump_core.media import load_media_key
+    for acc in accounts:
+        mk = load_media_key(acc.wxid, account_dir=acc.user_dir)
+        if mk:
+            print(f"  [ok] 媒体密钥: {mk.describe()}（图片可解密）")
+        else:
+            print("  [!] 媒体密钥: 未找到 kvcomm 统计文件，图片无法解密（文本不受影响）")
     try:
         store = get_store(args)
         store.ensure_ready(_progress)
@@ -158,13 +165,20 @@ def cmd_export(args) -> int:
             from wxdump_core.voice import collect_voices
             ids = {m.server_id for m in messages if m.msg_type == 34 and m.server_id}
             if ids:
-                media = ensure_plain(store.account.db_dir / "message" / "media_0.db")
-                voice_map = collect_voices(media, ids)
+                media_db = ensure_plain(store.account.db_dir / "message" / "media_0.db")
+                voice_map = collect_voices(media_db, ids)
                 print(f"      语音: 定位 {len(voice_map)}/{len(ids)} 条", flush=True)
+        media = None
+        if getattr(args, "with_images", False):
+            media = store.media_library(c["wxid"])
+            if media is None:
+                print("      [!] 取不到媒体密钥（缺 kvcomm 统计文件），本会话跳过图片导出",
+                      flush=True)
         files += export_chat(messages, c["name"], out_dir / c["wxid"], formats,
                              voice_map=voice_map, self_wxid=store.self_wxid(),
                              peer_wxid=c["wxid"], transcribe=args.transcribe,
                              asr_model=args.asr_model,
+                             media=media, image_variants=args.image_variants,
                              progress=lambda i, n: print(f"      转写: {i}/{n}", flush=True))
 
     if args.zip and len(files) > 1:
@@ -203,6 +217,11 @@ def main() -> int:
     p_exp.add_argument("--asr-model", default="small", dest="asr_model",
                        choices=["tiny", "base", "small", "medium", "large-v3"],
                        help="转写模型（默认 small；tiny/base 快但错字多，中文口音建议 small 起）")
+    p_exp.add_argument("--with-images", action="store_true", dest="with_images",
+                       help="导出图片：解密本地 .dat 到 images/ 子目录，HTML 内嵌 <img>、DOCX 内嵌图片本体")
+    p_exp.add_argument("--image-variants", default="best", dest="image_variants",
+                       choices=["best", "all"],
+                       help="best=每张图只导最优可显示版本（默认）；all=导出全部变体（高清/原图/缩略图）")
     p_exp.add_argument("--zip", action="store_true", help="多文件时打包 zip")
 
     p_ui = sub.add_parser("ui", help="启动 Web 界面")

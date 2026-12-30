@@ -168,6 +168,56 @@ def t_transcribe():
     assert n_asr > 0, "无任何转写结果"
 
 
+def t_images():
+    need_keys()
+    from wxdump_core.chat_store import ChatStore
+    from wxdump_core.exporters import export_chat
+    from wxdump_core.media import detect_ext
+    store = ChatStore()
+    contacts = store.list_contacts()
+    target = None
+    for c in contacts:
+        if c["msg_count"] <= 0:
+            continue
+        msgs = store.get_messages(c["wxid"])
+        if any(m.media_stem for m in msgs):
+            target = (c, msgs)
+            break
+    if not target:
+        raise SkipTest("本机无图片消息")
+    c, msgs = target
+    media = store.media_library(c["wxid"])
+    if media is None:
+        raise SkipTest("取不到媒体密钥（缺 kvcomm 统计文件）")
+    img_msgs = [m for m in msgs if m.media_stem]
+    out = Path("/tmp/wxdump-smoke-image")
+    import shutil
+    shutil.rmtree(out, ignore_errors=True)
+    files = export_chat(msgs, c["name"], out, ["md", "db", "html", "docx"],
+                        self_wxid=store.self_wxid(), peer_wxid=c["wxid"], media=media)
+    images = sorted((out / "images").glob("*"))
+    assert images, "未导出任何图片"
+    # 每张图都应命中已知图片魔数（wxgf 是微信自研动图，也算合法输出）
+    for p in images:
+        data = p.read_bytes()
+        assert detect_ext(data) in ("jpg", "png", "gif", "webp", "wxgf"), \
+            f"{p.name} 解密后不是已知图片格式"
+    md = next(f for f in files if f.suffix == ".md").read_text(encoding="utf-8")
+    assert "图片 ↓ images/" in md, "md 中无图片引用"
+    html = next(f for f in files if f.suffix == ".html").read_text(encoding="utf-8")
+    assert html.count("<img class=\"chat-img\"") == len(images), "html 图片标签数与文件数不符"
+    with zipfile.ZipFile(next(f for f in files if f.suffix == ".docx")) as zf:
+        media_parts = [n for n in zf.namelist() if n.startswith("word/media/")]
+        doc = zf.read("word/document.xml").decode()
+        assert len(media_parts) == len(images), \
+            f"docx 内嵌 {len(media_parts)} != 导出 {len(images)}"
+        assert doc.count("r:embed=") == len(images), "docx 图片引用数不符"
+    conn = sqlite3.connect(next(f for f in files if f.suffix == ".db"))
+    n = conn.execute("SELECT COUNT(*) FROM messages WHERE images IS NOT NULL").fetchone()[0]
+    conn.close()
+    assert n == len(images), f"db 图片记录 {n} != 文件 {len(images)}"
+
+
 def t_cli():
     r = subprocess.run([sys.executable, str(ROOT / "wxdump.py"), "status"],
                        capture_output=True, text=True, timeout=300)
@@ -220,6 +270,7 @@ def main() -> int:
     check("ChatStore 联系人+消息", t_store)
     check("六格式导出", t_export_formats)
     check("语音导出", t_voice)
+    check("图片导出", t_images)
     check("语音转文字", t_transcribe)
     check("Web API", t_web_api)
     check("MCP 协议", t_mcp)

@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import md5
 from pathlib import Path
@@ -17,6 +17,7 @@ from pathlib import Path
 from .db_access import open_plain
 from .key_capture import load_cached_passphrase
 from .key_derive import derive_keys, load_cached_keys
+from .media import extract_media_stem
 from .msg_render import decompress_content
 
 DEFAULT_ROOTS = [
@@ -54,13 +55,18 @@ class ChatMessage:
     type_name: str      # 渲染后的人类可读类型名
     text: str           # 渲染后的可读文本
     time_str: str
+    media_stem: str = ""      # 图片消息的本地文件名主干（32 位 hex）
+    images: list[str] = field(default_factory=list)  # 导出后的图片相对路径
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "time": self.time_str, "timestamp": self.timestamp,
             "sender": self.sender, "type": self.type_name,
             "type_code": self.msg_type, "content": self.text,
         }
+        if self.images:
+            d["images"] = list(self.images)
+        return d
 
 
 def discover_accounts(custom_root: Path | None = None) -> list[Account]:
@@ -193,17 +199,17 @@ class ChatStore:
                 names = dict(conn.execute("SELECT rowid, user_name FROM Name2Id"))
                 rows = conn.execute(
                     f"SELECT local_type, sort_seq, real_sender_id, create_time, server_id, "
-                    f"message_content, WCDB_CT_message_content FROM {table}"
+                    f"message_content, WCDB_CT_message_content, packed_info_data FROM {table}"
                 ).fetchall()
-                for lt_raw, seq, sender_id, ts, sid, content, ct in rows:
+                for lt_raw, seq, sender_id, ts, sid, content, ct, pid in rows:
                     sender = names.get(sender_id, f"id:{sender_id}")
-                    raw.append((sender, lt_raw, seq, ts, sid, content, ct))
+                    raw.append((sender, lt_raw, seq, ts, sid, content, ct, pid))
             finally:
                 conn.close()
 
         # 去重 + 排序（server_id 优先；无 server_id 用组合键）
         seen, merged = set(), []
-        for sender, lt_raw, seq, ts, sid, content, ct in raw:
+        for sender, lt_raw, seq, ts, sid, content, ct, pid in raw:
             msg_type = lt_raw & 0xFFFFFFFF
             if start and ts < start:
                 continue
@@ -214,10 +220,11 @@ class ChatStore:
             if key in seen:
                 continue
             seen.add(key)
-            merged.append((ts, seq or 0, sid, msg_type, sender, content))
+            merged.append((ts, seq or 0, sid, msg_type, sender, content, pid))
 
         messages: list[ChatMessage] = []
-        for ts, seq, sid, msg_type, sender, content in sorted(merged, key=lambda m: (m[0], m[1])):
+        for ts, seq, sid, msg_type, sender, content, pid in sorted(
+                merged, key=lambda m: (m[0], m[1])):
             content_str = (content.decode("utf-8", errors="replace")
                            if isinstance(content, bytes) else (content or ""))
             type_name, text = render_message(msg_type, content_str)
@@ -225,11 +232,27 @@ class ChatStore:
                 timestamp=ts, sort_seq=seq, server_id=sid, msg_type=msg_type,
                 sender=sender, content=content_str, type_name=type_name, text=text,
                 time_str=datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                media_stem=extract_media_stem(pid) if msg_type == 3 else "",
             ))
         return messages
 
     def self_wxid(self) -> str:
         return self.account.wxid
+
+    # ---------- 媒体（图片） ----------
+
+    def media_key(self):
+        """账号级媒体密钥（用于解密本地图片 .dat）。没有 kvcomm 时返回 None。"""
+        from .media import load_media_key
+        return load_media_key(self.account.wxid, account_dir=self.account.user_dir)
+
+    def media_library(self, session_wxid: str):
+        """某会话的本地图片库；密钥不可用时返回 None。"""
+        from .media import MediaLibrary
+        key = self.media_key()
+        if key is None:
+            return None
+        return MediaLibrary(self.account.user_dir, session_wxid, key)
 
     def contact_display_name(self, wxid: str) -> str:
         for c in self.list_contacts():

@@ -1,7 +1,8 @@
 # Save WeChat chat history as common files
 
-把 Linux 微信 4.x 的本地聊天记录解密并导出为通用格式文件（CSV / TXT / Word / SQLite / Markdown / JSONL），
-带 Web 图形界面和 MCP 服务，**零第三方 Python 依赖**（仅标准库 + 系统 `sqlcipher` / `gdb`）。
+把 Linux 微信 4.x 的本地聊天记录解密并导出为通用格式文件（CSV / TXT / Word / SQLite / Markdown / JSONL / HTML），
+连同**语音音频**与**图片**一并导出，带 Web 图形界面和 MCP 服务，**零第三方 Python 依赖**
+（仅标准库 + 系统 `sqlcipher` / `gdb`）。
 
 > 适用于：把自己电脑上、自己微信账号里的聊天记录导出备份为普通文件（如归档、打印、数据分析、
 > 喂给本地大模型）。全程本地处理，不上传任何数据。
@@ -22,7 +23,7 @@
 
 - **解密**：Linux 微信 4.1+ 的 WCDB/SQLCipher4 加密数据库（自动抓取密钥，无需手工逆向）
 - **选择**：单个 / 多个 / 全部联系人（好友、群聊、公众号），按名称/备注/wxid 模糊匹配
-- **格式**：`.csv`（Excel 友好）、`.txt`、`.docx`（零依赖生成）、`.db`（标准 SQLite）、`.md`、`.jsonl`，多联系人可打包 zip
+- **格式**：`.csv`（Excel 友好）、`.txt`、`.docx`（零依赖生成）、`.db`（标准 SQLite）、`.md`、`.jsonl`、`.html`，多联系人可打包 zip
 - **界面**：零依赖 Web UI（`./start.sh` 一条命令，浏览器操作：抓密钥向导 → 勾选联系人 → 勾格式 → 下载）
 - **MCP**：内置 MCP server，可在支持 MCP 的 AI 客户端中用自然语言调用
   （`wx_status` / `wx_list_contacts` / `wx_export_chats`）
@@ -37,7 +38,16 @@
   `pip3 install --user --break-system-packages faster-whisper 'av<19'`；
   模型默认 small（`--asr-model tiny/base/small/medium/large-v3`，中文口音建议 small 起）；
   首次运行自动下载模型（国内建议 `export HF_ENDPOINT=https://hf-mirror.com`）；
-  转写结果缓存于 `~/.wxdump/transcripts/`，重复导出不重复计算
+  转写结果缓存于 `<项目>/.wxdump/transcripts/`，重复导出不重复计算
+- **图片**：`--with-images`（或界面勾选「包含图片」）导出真实图片 —— 从微信本地
+  `msg/attach/<md5(会话)>/<年-月>/Img/` 取加密 `.dat`，用**账号级媒体密钥**离线解密
+  （密钥从 `~/.xwechat/net/kvcomm/key_<code>_*.statistic` 派生，无需微信在线）：
+  `aes_key = MD5(f"{code}{wxid}")[:16]`（按 ASCII 字节）、`xor_key = code & 0xFF`。
+  文件格式 V2：`[15 字节头][AES-128-ECB 密文][中间段][尾部单字节 XOR]`。
+  图片同时存三处：`images/` 独立文件 + **HTML 内嵌 `<img>`** + **DOCX 内嵌图片本体**；
+  `images` 字段另记入 **SQLite `.db` 的 `images` 列**。
+  实测本机 4332 条图片消息 **100% 命中本地文件**，导出图 100% 可正常解码。
+  变体：`--image-variants best`（默认，每张图导最优可显示版本）/`all`（高清/原图/缩略图全导）
 - **解析**：zstd 压缩消息解压、引用回复、音乐/链接卡片、文件、动画表情、通话时长等常见消息类型
 
 ## 简单架构
@@ -52,17 +62,21 @@
 │ PBKDF2 派生      passphrase + 各库 salt → enc_key             │
 │                 HMAC-SHA512 逐库验证（SQLCipher4 参数）         │
 │      ↓                                                       │
-│ sqlcipher 解密   只读快照 → 明文 SQLite（缓存于 ~/.wxdump/plain）│
+│ sqlcipher 解密   只读快照 → 明文 SQLite（缓存于 .wxdump/plain）    │
 │      ↓                                                       │
 │ 消息解析         三库合并 / server_id 去重 / zstd 解压 /        │
 │                 local_type 低32位 / appmsg 子类型渲染           │
+│      ↓                                                       │
+│ 媒体解密         账号级媒体密钥（kvcomm code 派生）→ AES-ECB +  │
+│                 单字节 XOR 还原图片 .dat → images/              │
 │      ↓                                                       │
 │ 多格式导出       CSV TXT DOCX SQLite MD JSONL + zip            │
 └─────────────────────────────────────────────────────────────┘
 
 入口层（CLI / Web UI / MCP）共用同一核心 wxdump_core/：
   elf_analyzer  key_capture  key_derive  db_access
-  chat_store    msg_render   exporters   web_server  mcp_server  android
+  chat_store    msg_render   media        exporters
+  web_server    mcp_server   android
 ```
 
 ## 快速开始
@@ -85,6 +99,8 @@ python3 wxdump.py contacts                # 列出联系人及消息数
 python3 wxdump.py export --contacts "张三" --formats csv,txt,docx,db,md,jsonl --out ./exports
 python3 wxdump.py export --all --formats txt,md --zip
 python3 wxdump.py export --contacts "张三" --with-voice --out ./exports   # 含语音音频
+python3 wxdump.py export --all --with-images --out ./exports   # 含图片
+python3 wxdump.py export --contacts "张三" --with-images --image-variants all --formats html,docx
 python3 wxdump.py ui --port 8765          # Web 界面
 python3 wxdump.py mcp                     # MCP server（stdio）
 ```
@@ -103,7 +119,9 @@ python3 wxdump.py mcp                     # MCP server（stdio）
 
 其他限制：
 - 微信 4.1+ 密钥函数仅在登录时被调用，因此**首次抓取密钥必须配合一次「退出账号 → 重新登录」**（工具会引导）
-- 除语音外导出为文本快照，不含图片/视频的二进制内容（以占位符标注）
+- 视频仅导出占位符（本地 `msg/video` 的 mp4 未接入）；`wxgf`（微信自研动图）原样导出为 `.wxgf`，
+  需微信客户端才能播放，这类图片通常同时有 JPEG 缩略图可用（`--image-variants all` 可一并导出）
+- 未在微信里点开过的原图，本地只有缩略图，无法凭空还原高清版
 - 微信版本大更新可能改变挂点/库结构，需等待适配
 
 ## 免责声明
@@ -112,8 +130,9 @@ python3 wxdump.py mcp                     # MCP server（stdio）
 2. 本项目与腾讯无关，未获得腾讯授权，不修改微信程序本体、不接触微信网络协议；密钥抓取仅在
    登录瞬间于本机内存短暂读取（<2 秒）即释放。但无法保证使用方式符合《微信个人帐号使用规范》，
    由此产生的账号风险（如功能限制）由使用者自行承担。
-3. 密钥缓存于 `~/.wxdump/`（权限 0600），**等同于你全部聊天记录的钥匙**，请妥善保管、
-   不需要时删除；Web UI 仅绑定 127.0.0.1 本机回环。
+3. 密钥缓存于项目目录下的 `.wxdump/`（权限 0600，已在 `.gitignore` 中排除），
+   **等同于你全部聊天记录的钥匙**，请妥善保管、不需要时删除；
+   Web UI 仅绑定 127.0.0.1 本机回环。
 4. 作者不对任何人使用本工具造成的任何直接或间接后果（包括数据丢失、账号异常、法律风险）不承担责任。
 5. 如你所在司法辖区禁止此类工具，请勿下载或使用。
 
@@ -127,7 +146,9 @@ python3 wxdump.py mcp                     # MCP server（stdio）
   - `wxdump_core/key_derive.py` — PBKDF2 派生 + HMAC 验证（注意 pgno 为小端）
   - `wxdump_core/db_access.py` — 只读快照 + sqlcipher 明文导出
   - `wxdump_core/chat_store.py` / `msg_render.py` — 联系人/消息模型与渲染
-  - `wxdump_core/exporters.py` — 六格式导出（DOCX 为 zipfile+OOXML 零依赖实现）
+  - `wxdump_core/media.py` — 账号级媒体密钥派生 + 图片 V2 格式解密（AES-ECB + 单字节 XOR，
+    纯 Python AES 兜底，不强制依赖 cryptography）
+  - `wxdump_core/exporters.py` — 七格式导出（DOCX 为 zipfile+OOXML 零依赖实现，图片内嵌）
   - `wxdump_core/web_server.py` / `mcp_server.py` — 两个入口层
 - 欢迎提交 Issue / PR（新格式、新消息类型渲染、新平台适配等）。**不接受任何以读取他人数据为目的的功能请求。**
 - 致谢：密钥挂点定位思路参考了 [wxchat-export](https://github.com/lopleec/wxchat-export) 与
