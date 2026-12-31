@@ -172,7 +172,7 @@ def cmd_export(args) -> int:
         if getattr(args, "with_images", False):
             media = store.media_library(c["wxid"])
             if media is None:
-                print("      [!] 取不到媒体密钥（缺 kvcomm 统计文件），本会话跳过图片导出",
+                print("      [!] 取不到媒体凭据（自动派生条件不满足），本会话跳过图片导出",
                       flush=True)
         files += export_chat(messages, c["name"], out_dir / c["wxid"], formats,
                              voice_map=voice_map, self_wxid=store.self_wxid(),

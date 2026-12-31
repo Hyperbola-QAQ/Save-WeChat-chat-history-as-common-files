@@ -86,7 +86,7 @@ while [ $# -gt 0 ]; do
 done
 
 echo "${C_B}──────────────────────────────────────────────${C_0}"
-echo "${C_B}  wxdump 一键导出（复用既有密钥 · 全程离线）${C_0}"
+echo "${C_B}  wxdump 一键导出（复用既有凭据 · 全程离线）${C_0}"
 echo "${C_B}──────────────────────────────────────────────${C_0}"
 
 # ---------- 1) 依赖检查 ----------
@@ -95,29 +95,29 @@ command -v python3 >/dev/null 2>&1 || die "未安装 python3（Arch: sudo pacman
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
     || die "需要 Python 3.10+（当前 $(python3 -V 2>&1)）"
 command -v sqlcipher >/dev/null 2>&1 \
-    || die "未安装 sqlcipher（Arch: sudo pacman -S sqlcipher）——解密数据库必需"
-ok "python3 $(python3 -V 2>&1 | cut -d' ' -f2) / sqlcipher 就绪"
+    || die "未安装 sqlcipher（Arch: sudo pacman -S sqlcipher）——读取本地数据必需"
+ok "python3 $(python3 -V 2>&1 | cut -d' ' -f2) / 数据读取组件就绪"
 
 # ---------- 2) 既有密钥检查 ----------
-say "检查已缓存密钥"
+say "检查已缓存的访问凭据"
 KEYS=".wxdump/db_keys.json"
 PASS=".wxdump/passphrase.json"
 MEDIA=".wxdump/media_key.json"
 
 if [ -f "$KEYS" ] && [ -s "$KEYS" ]; then
-    ok "数据库密钥已缓存: $KEYS"
+    ok "数据库凭据已缓存: $KEYS"
 elif [ -f "$PASS" ] && [ -s "$PASS" ]; then
-    ok "passphrase 已缓存（将自动派生各库密钥）: $PASS"
+    ok "主凭据已缓存（将自动派生各库凭据）: $PASS"
 else
-    bad "没有可用密钥。首次使用请先运行: ./start.sh"
-    echo "    （start.sh 会引导你抓取密钥并打开导出界面；抓完密钥后本脚本即可反复使用）"
+    bad "没有可用凭据。首次使用请先运行: ./start.sh"
+    echo "    （start.sh 会引导你完成一次初始配置并打开导出界面；配置完成后本脚本即可反复使用）"
     exit 1
 fi
 
 if [ -f "$MEDIA" ] && [ -s "$MEDIA" ]; then
-    ok "媒体密钥已缓存（图片可解密）: $MEDIA"
+    ok "媒体凭据已缓存（图片可导出）: $MEDIA"
 elif [ "$WITH_IMAGES" = "1" ]; then
-    warn "未找到媒体密钥缓存；若本机有 kvcomm 统计文件会自动派生，否则图片将被跳过"
+    warn "未找到媒体凭据缓存；若本机具备自动派生条件会自动补齐，否则图片将被跳过"
 fi
 
 # ---------- 3) 账号与数据量 ----------
